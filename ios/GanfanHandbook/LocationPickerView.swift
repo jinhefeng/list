@@ -12,10 +12,12 @@ private final class CurrentLocationModel: NSObject, ObservableObject, @preconcur
     private var isRequestingLocation = false
     private var locationWaiters: [UUID: CheckedContinuation<CLLocationCoordinate2D?, Never>] = [:]
 
-    override init() {
+    init(shouldRequestLocation: Bool = true) {
         manager = CLLocationManager()
         super.init()
-        manager.delegate = self
+        if shouldRequestLocation {
+            manager.delegate = self
+        }
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
     }
 
@@ -102,6 +104,10 @@ struct MapLocationSelection {
     let address: String
     let latitude: Double
     let longitude: Double
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
 }
 
 private struct MapLocationCandidate: Identifiable {
@@ -121,11 +127,27 @@ private struct MapLocationCandidate: Identifiable {
 }
 
 struct MapLocationPickerSheet: View {
+    let initialLocation: MapLocationSelection?
+    let initialSearchText: String?
     let onSelect: (MapLocationSelection) -> Void
+
+    init(
+        initialLocation: MapLocationSelection? = nil,
+        initialSearchText: String? = nil,
+        onSelect: @escaping (MapLocationSelection) -> Void
+    ) {
+        self.initialLocation = initialLocation
+        self.initialSearchText = initialSearchText
+        self.onSelect = onSelect
+    }
 
     var body: some View {
         NavigationStack {
-            MapLocationPickerView(onSelect: onSelect)
+            MapLocationPickerView(
+                initialLocation: initialLocation,
+                initialSearchText: initialSearchText,
+                onSelect: onSelect
+            )
         }
         .presentationDetents([.large])
     }
@@ -134,8 +156,10 @@ struct MapLocationPickerSheet: View {
 struct MapLocationPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isSearchFocused: Bool
-    @StateObject private var currentLocation = CurrentLocationModel()
+    @StateObject private var currentLocation: CurrentLocationModel
 
+    private let initialLocation: MapLocationSelection?
+    private let initialSearchText: String?
     let onSelect: (MapLocationSelection) -> Void
 
     @State private var query: String
@@ -143,20 +167,55 @@ struct MapLocationPickerView: View {
     @State private var searchResults: [MapLocationCandidate] = []
     @State private var isShowingSearchResults = false
     @State private var selectedLocation: MapLocationCandidate?
+    @State private var searchAnchor: CLLocationCoordinate2D?
     @State private var isSearching = false
     @State private var didCenterOnCurrentLocation = false
-    @State private var statusMessage = "地图优先定位到当前位置；也可以搜索或直接点选。"
+    @State private var statusMessage: String
 
-    init(onSelect: @escaping (MapLocationSelection) -> Void) {
+    init(
+        initialLocation: MapLocationSelection? = nil,
+        initialSearchText: String? = nil,
+        onSelect: @escaping (MapLocationSelection) -> Void
+    ) {
+        self.initialLocation = initialLocation
+        let normalizedSearchText = initialSearchText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasInitialSearchText = normalizedSearchText.map { !$0.isEmpty } ?? false
+        self.initialSearchText = hasInitialSearchText ? normalizedSearchText : nil
         self.onSelect = onSelect
-        _query = State(initialValue: "")
-
-        let center = CLLocationCoordinate2D(latitude: 35.86, longitude: 104.19)
-        let region = MKCoordinateRegion(
-            center: center,
-            span: MKCoordinateSpan(latitudeDelta: 18, longitudeDelta: 18)
+        _currentLocation = StateObject(
+            wrappedValue: CurrentLocationModel(shouldRequestLocation: initialLocation == nil && !hasInitialSearchText)
         )
-        _cameraPosition = State(initialValue: .userLocation(followsHeading: false, fallback: .region(region)))
+        _query = State(initialValue: "")
+        _searchAnchor = State(initialValue: initialLocation?.coordinate)
+
+        if let initialLocation {
+            let candidate = MapLocationCandidate(
+                name: initialLocation.storeName,
+                address: initialLocation.address,
+                coordinate: initialLocation.coordinate
+            )
+            _cameraPosition = State(initialValue: .region(Self.region(centeredOn: initialLocation.coordinate)))
+            _selectedLocation = State(initialValue: candidate)
+            _didCenterOnCurrentLocation = State(initialValue: true)
+            _statusMessage = State(initialValue: "地图已定位到原记录地点；搜索结果优先显示附近地点。")
+        } else if hasInitialSearchText {
+            let center = CLLocationCoordinate2D(latitude: 35.86, longitude: 104.19)
+            let region = MKCoordinateRegion(
+                center: center,
+                span: MKCoordinateSpan(latitudeDelta: 18, longitudeDelta: 18)
+            )
+            _cameraPosition = State(initialValue: .region(region))
+            _didCenterOnCurrentLocation = State(initialValue: true)
+            _statusMessage = State(initialValue: "正在定位原记录地点…")
+        } else {
+            let center = CLLocationCoordinate2D(latitude: 35.86, longitude: 104.19)
+            let region = MKCoordinateRegion(
+                center: center,
+                span: MKCoordinateSpan(latitudeDelta: 18, longitudeDelta: 18)
+            )
+            _cameraPosition = State(initialValue: .userLocation(followsHeading: false, fallback: .region(region)))
+            _statusMessage = State(initialValue: "地图优先定位到当前位置；也可以搜索或直接点选。")
+        }
     }
 
     var body: some View {
@@ -262,7 +321,9 @@ struct MapLocationPickerView: View {
             isShowingSearchResults = false
         }
         .onChange(of: currentLocation.updateID) { _, _ in
-            guard !didCenterOnCurrentLocation,
+            guard initialLocation == nil,
+                  initialSearchText == nil,
+                  !didCenterOnCurrentLocation,
                   selectedLocation == nil,
                   let coordinate = currentLocation.coordinate else { return }
             didCenterOnCurrentLocation = true
@@ -274,7 +335,13 @@ struct MapLocationPickerView: View {
             statusMessage = message
         }
         .task {
-            currentLocation.requestCurrentLocation()
+            if initialLocation == nil {
+                if let initialSearchText {
+                    await locateExistingAddress(initialSearchText)
+                } else {
+                    currentLocation.requestCurrentLocation()
+                }
+            }
             await Task.yield()
             isSearchFocused = true
         }
@@ -306,7 +373,12 @@ struct MapLocationPickerView: View {
         isSearching = true
         defer { isSearching = false }
 
-        let origin = await currentLocation.coordinate()
+        let origin: CLLocationCoordinate2D?
+        if let searchAnchor {
+            origin = searchAnchor
+        } else {
+            origin = await currentLocation.coordinate()
+        }
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = searchText
         if let origin {
@@ -314,7 +386,7 @@ struct MapLocationPickerView: View {
         }
         do {
             let response = try await MKLocalSearch(request: request).start()
-            let searchOrigin = currentLocation.coordinate ?? origin
+            let searchOrigin = searchAnchor ?? currentLocation.coordinate ?? origin
             let candidates = response.mapItems.map { item in
                 MapLocationCandidate(
                     name: item.name ?? "",
@@ -336,6 +408,28 @@ struct MapLocationPickerView: View {
         } catch {
             searchResults = []
             statusMessage = "地图搜索暂不可用；仍可直接点选地图位置。"
+        }
+    }
+
+    @MainActor
+    private func locateExistingAddress(_ searchText: String) async {
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = searchText
+        do {
+            guard let item = try await MKLocalSearch(request: request).start().mapItems.first else {
+                statusMessage = "无法定位原记录地址；可继续搜索或直接点选地图。"
+                return
+            }
+            let candidate = MapLocationCandidate(
+                name: item.name ?? "",
+                address: item.placemark.title ?? "",
+                coordinate: item.placemark.coordinate
+            )
+            searchAnchor = candidate.coordinate
+            select(candidate)
+            statusMessage = "地图已定位到原记录地点；搜索结果优先显示附近地点。"
+        } catch {
+            statusMessage = "无法定位原记录地址；可继续搜索或直接点选地图。"
         }
     }
 

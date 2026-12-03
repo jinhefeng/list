@@ -62,7 +62,7 @@ private enum JournalBrandLogoCatalog {
     }
 }
 
-private struct JournalRecordsRevision: Equatable {
+struct JournalRecordsRevision: Equatable {
     let databaseGeneration: Int
     let restorationGeneration: Int
 }
@@ -776,10 +776,7 @@ private struct JournalRecordCardRow: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if style.showsTimeInCard {
-                    Text(JournalRecordListFormatting.time(drink.consumedAt))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+                    timeAndNote
                 }
             }
 
@@ -851,10 +848,7 @@ private struct JournalRecordCardRow: View {
                 Spacer(minLength: 4)
 
                 if style.showsTimeInCard {
-                    Text(JournalRecordListFormatting.time(meal.consumedAt))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+                    timeAndNote
                 }
             }
 
@@ -892,6 +886,33 @@ private struct JournalRecordCardRow: View {
                 .truncationMode(.tail)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var timeAndNote: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text(JournalRecordListFormatting.time(item.record.consumedAt))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+
+            if !recordNotes.isEmpty {
+                Text(recordNotes)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
+                    .frame(maxWidth: 104, alignment: .trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var recordNotes: String {
+        switch item.record {
+        case .drink(let drink): drink.notes
+        case .meal(let meal): meal.notes
+        }
     }
 
     private var isMeal: Bool {
@@ -1024,7 +1045,7 @@ private struct JournalHistoryTimelineEntry: View {
     let isLast: Bool
     let brandCatalog: [String: MenuBrand]
 
-    private let dateColumnWidth: CGFloat = 58
+    private let dateColumnWidth: CGFloat = 76
     private let railWidth: CGFloat = 18
     private let rowPadding: CGFloat = 6
 
@@ -1039,6 +1060,14 @@ private struct JournalHistoryTimelineEntry: View {
                 Text(JournalRecordListFormatting.time(item.record.consumedAt))
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(.secondary)
+                if !recordNotes.isEmpty {
+                    Text(recordNotes)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(width: dateColumnWidth, alignment: .trailing)
 
@@ -1071,6 +1100,13 @@ private struct JournalHistoryTimelineEntry: View {
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+        }
+    }
+
+    private var recordNotes: String {
+        switch item.record {
+        case .drink(let drink): drink.notes
+        case .meal(let meal): meal.notes
         }
     }
 }
@@ -1683,6 +1719,8 @@ private struct HistoryView: View {
     let timeZone: TimeZone
     let brandCatalog: [String: MenuBrand]
     @State private var isShowingFilters = false
+    @State private var displayMode = HistoryDisplayMode.timeline
+    @State private var mapRecordOverlay: JournalRecordOverlayRoute?
 
     private let rowInsets = EdgeInsets(
         top: 0, leading: GanfanSpacing.pageHorizontal,
@@ -1722,8 +1760,73 @@ private struct HistoryView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                timelineList
+                    .opacity(displayMode == .timeline ? 1 : 0)
+                    .allowsHitTesting(displayMode == .timeline)
+                    .accessibilityHidden(displayMode != .timeline)
+
+                FoodMapView(
+                    isActive: displayMode == .map,
+                    library: library,
+                    query: request?.query,
+                    revision: revision,
+                    timeZone: timeZone,
+                    onOpenRecord: openMapRecord
+                )
+                .opacity(displayMode == .map ? 1 : 0)
+                .allowsHitTesting(displayMode == .map)
+                .accessibilityHidden(displayMode != .map)
+            }
+        }
+        .background(GanfanPalette.canvas)
+        .tint(GanfanPalette.forest)
+        .navigationTitle("全部记录")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .searchable(
+            text: $state.searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "搜索饮品、餐厅或菜品"
+        )
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    displayMode = displayMode == .timeline ? .map : .timeline
+                } label: {
+                    Image(systemName: displayMode == .timeline ? "map" : "list.bullet.rectangle")
+                }
+                .accessibilityLabel(displayMode == .timeline ? "切换到地图" : "切换到时间线")
+                .accessibilityHint("在时间线和地图之间切换")
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isShowingFilters = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("筛选记录")
+            }
+        }
+        .sheet(isPresented: $isShowingFilters) {
+            NavigationStack {
+                HistoryFiltersView(
+                    startDate: $state.startDate,
+                    endDate: $state.endDate,
+                    selectedTypes: $state.selectedTypes
+                )
+            }
+        }
+        .sheet(item: $mapRecordOverlay) { route in
+            JournalRecordOverlaySheet(route: route)
+        }
+    }
+
+    private var timelineList: some View {
         let visibleItems = state.visibleItems
-        List {
+        return List {
             Text(filterSummary)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -1804,36 +1907,24 @@ private struct HistoryView: View {
             await state.refresh(request, in: library, force: true)
         }
         .background(GanfanPalette.canvas)
-        .tint(GanfanPalette.forest)
-        .navigationTitle("全部记录")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .searchable(
-            text: $state.searchText,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "搜索饮品、餐厅或菜品"
-        )
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    isShowingFilters = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .accessibilityLabel("筛选记录")
-            }
-        }
-        .sheet(isPresented: $isShowingFilters) {
-            NavigationStack {
-                HistoryFiltersView(
-                    startDate: $state.startDate,
-                    endDate: $state.endDate,
-                    selectedTypes: $state.selectedTypes
-                )
-            }
+    }
+
+    private func openMapRecord(_ id: UUID) {
+        guard let library else { return }
+        Task {
+            let entry = await Task.detached(priority: .userInitiated) {
+                try? library.record(id: id)
+            }.value
+            guard let entry else { return }
+            mapRecordOverlay = .record(entry)
         }
     }
 
+}
+
+private enum HistoryDisplayMode: Hashable {
+    case timeline
+    case map
 }
 
 private struct HistoryFiltersView: View {

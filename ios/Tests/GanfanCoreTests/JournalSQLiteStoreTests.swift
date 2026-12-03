@@ -104,6 +104,54 @@ final class JournalSQLiteStoreTests: XCTestCase {
         XCTAssertEqual(allHistorySearch.items.map(\.id), [old.id])
     }
 
+    func testMapRecordsReuseHistoryFiltersAndReturnLightweightLocationsAndCoverPhotos() throws {
+        let directory = try makeTemporaryDirectory()
+        let store = try JournalSQLiteStore(url: directory.appendingPathComponent("library.sqlite"))
+        defer { store.close() }
+
+        let day = Calendar.current.startOfDay(for: .now)
+        let locationRecord = try MealRecord(
+            id: uuid("11000000-0000-0000-0000-000000000001"),
+            consumedAt: day.addingTimeInterval(12 * 60 * 60),
+            storeName: "面包小馆",
+            locationAddress: "湖滨路",
+            latitude: 30.25,
+            longitude: 120.17,
+            dishes: [
+                try MealDish(name: "汤面"),
+                try MealDish(name: "脆皮面包", photo: makePhoto("21000000-0000-0000-0000-000000000002"))
+            ]
+        )
+        let missingLocationRecord = try MealRecord(
+            id: uuid("11000000-0000-0000-0000-000000000003"),
+            consumedAt: day.addingTimeInterval(13 * 60 * 60),
+            storeName: "家庭厨房",
+            dishes: [try MealDish(name: "面包早餐")]
+        )
+        let excludedDrink = try DrinkRecord(
+            consumedAt: day.addingTimeInterval(14 * 60 * 60),
+            drinkName: "面包拿铁",
+            latitude: 30.25,
+            longitude: 120.17
+        )
+        try store.save(.meal(locationRecord))
+        try store.save(.meal(missingLocationRecord))
+        try store.save(.drink(excludedDrink))
+
+        let snapshot = try store.mapRecords(matching: JournalHistoryQuery(
+            startDate: day,
+            endDate: day,
+            recordTypes: ["meal"],
+            searchText: "面包"
+        ))
+
+        XCTAssertEqual(Set(snapshot.map(\.id)), [locationRecord.id, missingLocationRecord.id])
+        XCTAssertEqual(snapshot.first(where: { $0.id == locationRecord.id })?.latitude, 30.25)
+        XCTAssertEqual(snapshot.first(where: { $0.id == locationRecord.id })?.photo?.id,
+                       uuid("21000000-0000-0000-0000-000000000002"))
+        XCTAssertNil(snapshot.first(where: { $0.id == missingLocationRecord.id })?.latitude)
+    }
+
     func testTenYearsOfRecordsCanBePagedWithoutDuplicatesAndSearchOldestEntry() throws {
         let directory = try makeTemporaryDirectory()
         let store = try JournalSQLiteStore(url: directory.appendingPathComponent("library.sqlite"))
@@ -116,6 +164,8 @@ final class JournalSQLiteStoreTests: XCTestCase {
             let record = try DrinkRecord(
                 consumedAt: firstDate.addingTimeInterval(Double(index) * 4 * 60 * 60),
                 drinkName: "样本饮品 \(index)",
+                latitude: 30 + Double(index % 1000) / 10_000,
+                longitude: 120 + Double(index % 1000) / 10_000,
                 notes: index == 0 ? "多年以前唯一命中" : ""
             )
             records.append(.drink(record))
@@ -144,6 +194,11 @@ final class JournalSQLiteStoreTests: XCTestCase {
         )
         XCTAssertEqual(oldestMatch.items.map(\.id), [oldestRecord.id])
         XCTAssertFalse(oldestMatch.hasMore)
+
+        let mapRecords = try store.mapRecords(matching: JournalHistoryQuery())
+        XCTAssertEqual(mapRecords.count, 22_000)
+        XCTAssertTrue(mapRecords.allSatisfy(\.hasValidLocation))
+        XCTAssertEqual(mapRecords.last?.id, oldestRecord.id)
     }
 
     func testReplacingRecordRemovesOldNutritionSources() throws {
@@ -239,6 +294,17 @@ final class JournalSQLiteStoreTests: XCTestCase {
 
     private func uuid(_ value: String) -> UUID {
         UUID(uuidString: value)!
+    }
+
+    private func makePhoto(_ id: String) throws -> PhotoAsset {
+        let identifier = uuid(id)
+        return try PhotoAsset(
+            id: identifier,
+            fileName: "\(identifier.uuidString).jpg",
+            fileExtension: "jpg",
+            byteCount: 128,
+            sha256: String(repeating: "a", count: 64)
+        )
     }
 
     private func makeTemporaryDirectory() throws -> URL {

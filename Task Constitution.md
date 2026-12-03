@@ -53,6 +53,14 @@ Build the meal-logging product, with the current release direction as the native
 - Acceptance: IOS-3-16/17 and relevant real-device checks pass; build, automation, UI runtime and cloud sync evidence remain distinct.
 - Depends on: T6.1–T6.3
 
+#### T6.5 — 饮食地图
+- Status: 进行中（轻量查询、聚合和历史入口已实现；设备与性能验收待完成）
+- Objective: 在 iOS「历史」按位置浏览本机饮品与用餐记录，支持照片聚合和补地点。
+- Acceptance: IOS-MAP-01 至 08 通过，含旧记录、国内坐标对齐和 22,000 条真机性能。
+- Depends on: T6.2 的 SQLite 仓储、T6.3 的历史筛选与详情。
+- Details: [开发方案](docs/ios-food-map-delivery-plan.md) · [照片展开与简洁底图（待实施）](docs/ios-food-map-delivery-plan.md#照片展开与简洁底图)
+- Current result: 共用 SQLite 历史筛选、轻量地图快照、最多 60 个聚合标记、地图／时间线切换及无位置列表已接入；Swift 核心测试 80/80、iOS Simulator 构建通过。首屏地图范围已改为按 Web Mercator 坐标和画布比例拟合；该修正后的标记可见性尚未复验。22,000 条真机性能、中国大陆坐标对照与剩余页面验收待完成。
+
 ### T1 — Catalog structure, maintenance, and update foundation
 - Status: 进行中
 - Objective: Define the catalog contract, in-app maintenance flow, batch import, and safe mini-program update path.
@@ -90,10 +98,10 @@ Build the meal-logging product, with the current release direction as the native
 - Next action: Check date grouping, content scrolling, and navigation through Today links and native back; review the photo stack and viewer in WeChat Developer Tools, then verify map selection and dish ordering on device.
 
 ## 4. Current Focus
-- Task: T6.4
-- Parent path: T6 → T6.4
-- Objective: Verify the implemented history/storage change with isolated legacy data, large synthetic libraries, device interaction, and backup/restore evidence.
-- Next action: 在隔离资料上验证真实 SwiftData 迁移与历史滚动；用目标 iPhone 和 11k/22k 合成资料记录启动、查询、卡顿及内存数据。其他页面视觉验收仍保留在 T6.1/T6.3。
+- Task: T6.5
+- Parent path: T6 → T6.5
+- Objective: Deliver location-based browsing for local drink and meal records, then verify map behavior and performance on device.
+- Next action: 在 Device Hub 恢复交互后复验投影视野与地图标记、详情往返和时间线位置；随后用目标 iPhone 与 22,000 条资料记录 P95、卡顿和内存，并完成中国大陆坐标对照。
 
 ## 5. Decision Log
 | Date | Decision | Rationale | Impact |
@@ -132,6 +140,7 @@ Build the meal-logging product, with the current release direction as the native
 ## 7. Change History
 | Date | Change | Reason | Affected tasks |
 |---|---|---|---|
+| 2026-11-26 | 为历史页接入饮食地图查询、聚合、地图切换与缺失地点列表；核心测试 80/80、模拟器构建通过，设备和性能验收待做。 | 用户要求开始实施；保持页面及真机证据与构建结果分开。 | T6.5 |
 | 2026-11-17 | Updated native iOS Insights and IOS-3-13/14 acceptance for the requested metric order, daily meal/drink nutrition trends, separate beverage metrics, estimate handling, and missing-data gaps. | User approved syncing the new page scope into the project documentation. | T6.3 |
 | 2026-10-26 | Added read-only photo/cache diagnostics and exact photo errors. | User approved diagnosis; device check pending. | T5 |
 | 2026-11-13 | Started native iOS app “吃吃喝喝” as a fresh local-first product with selected-folder iCloud Drive backups; no historical-data migration. | User approved the iOS direction and development plan. | T6 |
@@ -177,6 +186,7 @@ Build the meal-logging product, with the current release direction as the native
 - Format: v1 single-file
 - iOS plan: docs/ios-development-plan.md；今日页性能修复与验收（T6.3/T6.4）：`docs/ios-today-performance-plan.md`
 - 全部历史与长期存储（T6.2–T6.4，代码完成；Swift 核心测试 72/72、22,000 条分页通过、模拟器目标构建通过；真实用户旧库、设备性能和 iCloud 验收待完成）。历史默认日期不限，日期筛选可选。[开发计划](docs/ios-journal-storage-delivery-plan.md)
+- iOS AI 识别队列（T6.2–T6.4，方案草案）。[识别队列方案](docs/ios-ai-recognition-queue-plan.md)
 - History: recent changes retained here
 
 ## 9. Current Round

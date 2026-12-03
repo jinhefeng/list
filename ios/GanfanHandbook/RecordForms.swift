@@ -133,6 +133,24 @@ struct DrinkRecordForm: View {
         }
     }
 
+    private var currentMapLocation: MapLocationSelection? {
+        guard let locationLatitude, let locationLongitude else { return nil }
+        return MapLocationSelection(
+            storeName: locationName,
+            address: locationAddress,
+            latitude: locationLatitude,
+            longitude: locationLongitude
+        )
+    }
+
+    private var currentMapSearchText: String? {
+        guard currentMapLocation == nil else { return nil }
+        let parts = [locationName, locationAddress]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
     var body: some View {
         Form {
             Section {
@@ -419,7 +437,10 @@ struct DrinkRecordForm: View {
                     }
                 }
             case .map:
-                MapLocationPickerSheet { selection in
+                MapLocationPickerSheet(
+                    initialLocation: currentMapLocation,
+                    initialSearchText: currentMapSearchText
+                ) { selection in
                     locationName = selection.storeName
                     locationAddress = selection.address
                     locationLatitude = selection.latitude
@@ -830,7 +851,7 @@ struct DrinkRecordForm: View {
         }
     }
 
-    private func applyPhotoMetadata(_ metadata: DrinkPhotoMetadata) async {
+    private func applyPhotoMetadata(_ metadata: PhotoCaptureMetadata) async {
         if let capturedAt = metadata.capturedAt {
             consumedAt = capturedAt
         }
@@ -1162,12 +1183,8 @@ struct DrinkRecordForm: View {
     }
 }
 
-private struct DrinkPhotoMetadata: Sendable {
-    let capturedAt: Date?
-    let latitude: Double?
-    let longitude: Double?
-
-    static func read(from data: Data, itemIdentifier: String?) -> DrinkPhotoMetadata {
+private enum PhotoMetadataReader {
+    static func read(from data: Data, itemIdentifier: String?) -> PhotoCaptureMetadata {
         var capturedAt: Date?
         var latitudeValue: Double?
         var longitudeValue: Double?
@@ -1210,7 +1227,7 @@ private struct DrinkPhotoMetadata: Sendable {
             }
         }
 
-        return DrinkPhotoMetadata(capturedAt: capturedAt, latitude: latitudeValue, longitude: longitudeValue)
+        return PhotoCaptureMetadata(capturedAt: capturedAt, latitude: latitudeValue, longitude: longitudeValue)
     }
 
     private static func parseDate(_ value: String?, offset: String?) -> Date? {
@@ -1243,12 +1260,12 @@ private struct DrinkPhotoMetadata: Sendable {
 
 private struct DrinkPhotoImportResult: Sendable {
     let previewData: Data?
-    let metadata: DrinkPhotoMetadata
+    let metadata: PhotoCaptureMetadata
 
     static func prepare(from data: Data, itemIdentifier: String?) -> DrinkPhotoImportResult {
         DrinkPhotoImportResult(
             previewData: DrinkPhotoPreview.thumbnailData(from: data),
-            metadata: DrinkPhotoMetadata.read(from: data, itemIdentifier: itemIdentifier)
+            metadata: PhotoMetadataReader.read(from: data, itemIdentifier: itemIdentifier)
         )
     }
 }
@@ -1324,6 +1341,31 @@ struct MealRecordForm: View {
         _dishes = State(initialValue: originalRecord?.dishes.map(MealDishDraft.init(dish:)) ?? [MealDishDraft()])
     }
 
+    private var currentMapLocation: MapLocationSelection? {
+        guard let locationLatitude, let locationLongitude else { return nil }
+        return MapLocationSelection(
+            storeName: storeName,
+            address: locationAddress,
+            latitude: locationLatitude,
+            longitude: locationLongitude
+        )
+    }
+
+    private var currentMapSearchText: String? {
+        guard currentMapLocation == nil else { return nil }
+        let parts = [storeName, locationAddress]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private var hasSpecifiedLocation: Bool {
+        !storeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !locationAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || locationLatitude != nil
+            || locationLongitude != nil
+    }
+
     var body: some View {
         Form {
             Section("用餐地点") {
@@ -1353,7 +1395,11 @@ struct MealRecordForm: View {
 
             Section {
                 ForEach(dishes) { dish in
-                    MealDishEditorRow(draft: binding(for: dish), storeName: storeName) {
+                    MealDishEditorRow(
+                        draft: binding(for: dish),
+                        storeName: storeName,
+                        onPhotoMetadata: applyMealPhotoMetadata
+                    ) {
                         dishes.removeAll { $0.id == dish.id }
                     }
                         .padding(.vertical, 6)
@@ -1398,10 +1444,11 @@ struct MealRecordForm: View {
             }
         }
         .sheet(isPresented: $isSelectingLocation) {
-            MapLocationPickerSheet { selection in
-                if storeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    storeName = selection.storeName
-                }
+            MapLocationPickerSheet(
+                initialLocation: currentMapLocation,
+                initialSearchText: currentMapSearchText
+            ) { selection in
+                storeName = selection.storeName
                 confirmedMapAddress = selection.address
                 locationAddress = selection.address
                 locationLatitude = selection.latitude
@@ -1434,6 +1481,41 @@ struct MealRecordForm: View {
 
     private func moveDishes(from source: IndexSet, to destination: Int) {
         dishes.move(fromOffsets: source, toOffset: destination)
+    }
+
+    @MainActor
+    private func applyMealPhotoMetadata(_ metadata: PhotoCaptureMetadata) {
+        guard let update = MealPhotoMetadataPolicy.update(
+            locationIsSpecified: hasSpecifiedLocation,
+            metadata: metadata
+        ) else { return }
+
+        if let capturedAt = update.capturedAt {
+            consumedAt = capturedAt
+        }
+
+        guard let latitude = update.latitude, let longitude = update.longitude else { return }
+        locationLatitude = latitude
+        locationLongitude = longitude
+
+        Task { @MainActor in
+            guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(
+                CLLocation(latitude: latitude, longitude: longitude)
+            ).first else { return }
+            guard locationLatitude == latitude,
+                  locationLongitude == longitude,
+                  storeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  locationAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+            if let name = placemark.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                storeName = name
+            }
+            let address = MapLocationPickerView.address(from: placemark)
+            if !address.isEmpty {
+                confirmedMapAddress = address
+                locationAddress = address
+            }
+        }
     }
 
     private func saveRecord() {
@@ -2039,6 +2121,7 @@ private struct MealDishEditorRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var draft: MealDishDraft
     let storeName: String
+    let onPhotoMetadata: @MainActor (PhotoCaptureMetadata) -> Void
     let onRemove: () -> Void
     @State private var savedPhotoData: Data?
     @State private var errorMessage: String?
@@ -2226,6 +2309,12 @@ private struct MealDishEditorRow: View {
             guard let data = try await selectedPhoto.loadTransferable(type: Data.self),
                   UIImage(data: data) != nil else { throw AISettingsError.noPhoto }
             guard !Task.isCancelled, draft.selectedPhoto == selectedPhoto else { return }
+            let itemIdentifier = selectedPhoto.itemIdentifier
+            let metadata = await Task.detached(priority: .utility) {
+                PhotoMetadataReader.read(from: data, itemIdentifier: itemIdentifier)
+            }.value
+            guard !Task.isCancelled, draft.selectedPhoto == selectedPhoto else { return }
+            onPhotoMetadata(metadata)
             draft.photoData = data
             draft.photoExtension = selectedPhoto.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             draft.photoRemoved = false

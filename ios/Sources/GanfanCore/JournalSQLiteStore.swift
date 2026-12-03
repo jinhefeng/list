@@ -51,6 +51,86 @@ public struct JournalHistoryPage: Sendable {
     public let hasMore: Bool
 }
 
+public struct JournalMapRecord: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let kind: String
+    public let consumedAt: Date
+    public let latitude: Double?
+    public let longitude: Double?
+    public let title: String
+    public let placeName: String
+    public let photo: PhotoAsset?
+
+    public var hasValidLocation: Bool {
+        guard let latitude, let longitude else { return false }
+        return latitude.isFinite && longitude.isFinite
+            && (-90...90).contains(latitude) && (-180...180).contains(longitude)
+    }
+
+    public init(
+        id: UUID,
+        kind: String,
+        consumedAt: Date,
+        latitude: Double?,
+        longitude: Double?,
+        title: String,
+        placeName: String,
+        photo: PhotoAsset?
+    ) {
+        self.id = id
+        self.kind = kind
+        self.consumedAt = consumedAt
+        self.latitude = latitude
+        self.longitude = longitude
+        self.title = title
+        self.placeName = placeName
+        self.photo = photo
+    }
+}
+
+public struct JournalMapViewport: Equatable, Sendable {
+    public let centerX: Double
+    public let centerY: Double
+    public let width: Double
+    public let height: Double
+
+    public init(centerX: Double, centerY: Double, width: Double, height: Double) {
+        self.centerX = centerX
+        self.centerY = centerY
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct JournalMapCluster: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let latitude: Double
+    public let longitude: Double
+    public let recordIDs: [UUID]
+    public let representativeRecordID: UUID
+
+    public var recordCount: Int { recordIDs.count }
+
+    public init(
+        id: String,
+        latitude: Double,
+        longitude: Double,
+        recordIDs: [UUID],
+        representativeRecordID: UUID
+    ) {
+        self.id = id
+        self.latitude = latitude
+        self.longitude = longitude
+        self.recordIDs = recordIDs
+        self.representativeRecordID = representativeRecordID
+    }
+}
+
+private struct JournalHistoryFilter {
+    let clauses: [String]
+    let values: [SQLiteValue]
+}
+
 public struct JournalLegacyRecordIssue: Sendable, Identifiable {
     public let id: String
     public let recordType: String
@@ -373,30 +453,11 @@ public final class JournalSQLiteStore: @unchecked Sendable {
         limit: Int = 50
     ) throws -> JournalHistoryPage {
         let batchSize = min(max(limit, 1), 200)
-        let types = query.recordTypes.intersection(["drink", "meal"]).sorted()
-        guard !types.isEmpty else { return JournalHistoryPage(items: [], nextCursor: nil, hasMore: false) }
-
-        var clauses: [String] = []
-        var values: [SQLiteValue] = []
-        if let startDate = query.startDate {
-            let start = Calendar.current.startOfDay(for: startDate)
-            clauses.append("consumed_at >= ?")
-            values.append(.double(start.timeIntervalSince1970))
+        guard let filter = Self.historyFilter(for: query) else {
+            return JournalHistoryPage(items: [], nextCursor: nil, hasMore: false)
         }
-        if let endDate = query.endDate {
-            let endDay = Calendar.current.startOfDay(for: endDate)
-            let endExclusive = Calendar.current.date(byAdding: .day, value: 1, to: endDay) ?? endDay.addingTimeInterval(86_400)
-            clauses.append("consumed_at < ?")
-            values.append(.double(endExclusive.timeIntervalSince1970))
-        }
-        clauses.append("kind IN (\(Array(repeating: "?", count: types.count).joined(separator: ",")))")
-        values.append(contentsOf: types.map(SQLiteValue.text))
-
-        let foldedQuery = Self.fold(query.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !foldedQuery.isEmpty {
-            clauses.append("instr(search_key, ?) > 0")
-            values.append(.text(foldedQuery))
-        }
+        var clauses = filter.clauses
+        var values = filter.values
         let dayExpression = "date(consumed_at, 'unixepoch', 'localtime')"
         if let cursor {
             clauses.append("(\(dayExpression) < ? OR (\(dayExpression) = ? AND (consumed_at > ? OR (consumed_at = ? AND id > ?))))")
@@ -427,6 +488,58 @@ public final class JournalSQLiteStore: @unchecked Sendable {
                 )
             }
             return JournalHistoryPage(items: entries, nextCursor: nextCursor, hasMore: hasMore)
+        }
+    }
+
+    /// Reads the compact fields used by the map and its record lists.
+    /// The same filters as history apply, while records sort newest first.
+    public func mapRecords(matching query: JournalHistoryQuery) throws -> [JournalMapRecord] {
+        guard let filter = Self.historyFilter(for: query) else { return [] }
+        let sql = """
+        SELECT r.id, r.kind, r.consumed_at, r.latitude, r.longitude,
+               CASE r.kind WHEN 'drink' THEN COALESCE(NULLIF(r.drink_name, ''), '饮品记录')
+                           ELSE COALESCE(NULLIF(r.store_name, ''), '用餐记录') END,
+               CASE r.kind WHEN 'drink' THEN COALESCE(NULLIF(r.location_name, ''), r.location_address, '')
+                           ELSE COALESCE(NULLIF(r.store_name, ''), r.location_address, '') END,
+               CASE r.kind WHEN 'drink' THEN r.photo_id ELSE first_dish.photo_id END,
+               CASE r.kind WHEN 'drink' THEN r.photo_file_name ELSE first_dish.photo_file_name END,
+               CASE r.kind WHEN 'drink' THEN r.photo_file_extension ELSE first_dish.photo_file_extension END,
+               CASE r.kind WHEN 'drink' THEN r.photo_byte_count ELSE first_dish.photo_byte_count END,
+               CASE r.kind WHEN 'drink' THEN r.photo_sha256 ELSE first_dish.photo_sha256 END
+        FROM journal_records AS r
+        LEFT JOIN meal_dishes AS first_dish
+          ON first_dish.id = (
+              SELECT candidate.id FROM meal_dishes AS candidate
+              WHERE candidate.record_id = r.id AND candidate.photo_id IS NOT NULL
+              ORDER BY candidate.position ASC LIMIT 1
+          )
+        WHERE \(filter.clauses.joined(separator: " AND "))
+        ORDER BY r.consumed_at DESC, r.id ASC
+        """
+        return try withDatabase { database in
+            try Self.queryRows(sql, parameters: filter.values, in: database).compactMap { row -> JournalMapRecord? in
+                guard let id = UUID(uuidString: row.text(0)) else { return nil }
+                let photo = try Self.decodePhoto(row, start: 7)
+                let latitude = row.optionalDouble(3)
+                let longitude = row.optionalDouble(4)
+                let coordinateIsValid: Bool
+                if let latitude, let longitude {
+                    coordinateIsValid = latitude.isFinite && longitude.isFinite
+                        && (-90...90).contains(latitude) && (-180...180).contains(longitude)
+                } else {
+                    coordinateIsValid = false
+                }
+                return JournalMapRecord(
+                    id: id,
+                    kind: row.text(1),
+                    consumedAt: Date(timeIntervalSince1970: row.optionalDouble(2) ?? 0),
+                    latitude: coordinateIsValid ? latitude : nil,
+                    longitude: coordinateIsValid ? longitude : nil,
+                    title: row.text(5),
+                    placeName: row.text(6),
+                    photo: photo
+                )
+            }
         }
     }
 
@@ -892,6 +1005,35 @@ public final class JournalSQLiteStore: @unchecked Sendable {
 
     private static func incrementDataGeneration(in database: OpaquePointer) throws {
         try execute("UPDATE library_metadata SET value = CAST(value AS INTEGER) + 1 WHERE key = 'data_generation'", in: database)
+    }
+
+    private static func historyFilter(for query: JournalHistoryQuery) -> JournalHistoryFilter? {
+        let types = query.recordTypes.intersection(["drink", "meal"]).sorted()
+        guard !types.isEmpty else { return nil }
+
+        var clauses: [String] = []
+        var values: [SQLiteValue] = []
+        if let startDate = query.startDate {
+            let start = Calendar.current.startOfDay(for: startDate)
+            clauses.append("consumed_at >= ?")
+            values.append(.double(start.timeIntervalSince1970))
+        }
+        if let endDate = query.endDate {
+            let endDay = Calendar.current.startOfDay(for: endDate)
+            let endExclusive = Calendar.current.date(byAdding: .day, value: 1, to: endDay)
+                ?? endDay.addingTimeInterval(86_400)
+            clauses.append("consumed_at < ?")
+            values.append(.double(endExclusive.timeIntervalSince1970))
+        }
+        clauses.append("kind IN (\(Array(repeating: "?", count: types.count).joined(separator: ",")))")
+        values.append(contentsOf: types.map(SQLiteValue.text))
+
+        let foldedQuery = Self.fold(query.searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !foldedQuery.isEmpty {
+            clauses.append("instr(search_key, ?) > 0")
+            values.append(.text(foldedQuery))
+        }
+        return JournalHistoryFilter(clauses: clauses, values: values)
     }
 
     private static func queryRecordRow(_ sql: String, values: [SQLiteValue], in database: OpaquePointer) throws -> [RecordRow] {
